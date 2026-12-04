@@ -20,6 +20,13 @@ set(MX_Include_Dirs
 # STM32CubeMX generated application sources
 set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/main.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/pid.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/imu.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/motor.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/line_sensor.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/line_follow.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/control.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/telemetry.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/stm32f3xx_it.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/stm32f3xx_hal_msp.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sysmem.c
