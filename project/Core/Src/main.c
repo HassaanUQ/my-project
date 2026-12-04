@@ -4,6 +4,9 @@
   * @file  main.c
   * @brief Self-balancing robot: complementary filter + PID, 100 Hz TIM6 loop
   *
+  *  Plot support: UART commands (t/c/q/w/h), 50 Hz CSV mode for the PC
+  *  plotter plot_serial.py (sensors, gyro, accel, tilt, PID terms, wheel PWM).
+  *
   *  STAGE 3 of line following:
   *   Stage 1: sensors read by ADC interrupt, blue LEDs show the line
   *   Stage 2: steering keeps the line under the middle of the sensor bar
@@ -49,6 +52,13 @@ typedef struct {
   float gyro;       // gyro rate (dps)
   float acc;        // accel angle (deg)
 } imu_output;
+
+/* Extra values copied out for the live plots only (nothing reads them back) */
+typedef struct {
+  float   p, i, d;          // PID terms: P = KP*error, I = KI*integral, D = -KD*gyro
+  int16_t pwm_r, pwm_l;     // duty actually sent to each wheel, signed: + FORWARD, - BACKWARD
+  int16_t ax, az;           // raw accelerometer X and Z (about 16384 per g)
+} plot_extra_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -83,7 +93,12 @@ typedef struct {
 
 /* ---- Telemetry ---- */
 #define ENABLE_LOGGING  1
-#define UART_DIVIDER    5            // 100 Hz / 5 = 20 Hz
+#define UART_DIVIDER    5            // TEXT mode: 100 Hz / 5 = 20 Hz
+#define PLOT_DIVIDER    2            // PLOT (CSV) mode: 100 Hz / 2 = 50 Hz -> smooth live plots
+#define LOG_START_MODE  LOG_TEXT     // mode after reset (the plotter switches to CSV by itself)
+#define LOG_QUIET       0            // no output
+#define LOG_TEXT        1            // readable lines for a serial terminal
+#define LOG_CSV         2            // one compact CSV line per sample, for plot_serial.py
 
 /* ---- Gyroscope L3GD20 (SPI) ---- */
 #define GYRO_CTRL_REG1      0x20
@@ -109,11 +124,15 @@ typedef struct {
 #define LINE_ADC_IRQ_PRIO   15       // lowest priority: can never delay the balance loop
 #define LINE_LED_PINS       (LD4_Pin | LD9_Pin)          // the two blue LEDs
 #define LINE_PRINT_SENSORS  1        // 1 = also print the 6 sensor values (white-subtracted)
+#define LINE_CENTRE         4.0f     // position 0 = under D4 (was 4.5). Makes D3 and D5 equally far
+                                     //   from the centre (+1 / -1), so both sides steer equally
+#define LINE_GAP_FILL       1        // 1 = fill the holes left by the dead D4 and D7 (see Line_Process)
+#define LINE_GAP_SCANS      30       // keep a filled-in position at most this many scans (30 = 0.3 s)
 
 /* ================== STAGE 2: STEERING (turn in place, no forward drive) ================== */
 #define STEER_ENABLE        1        // 0 = no steering: robot balances exactly like Stage 1
 #define STEER_SIGN          -1.0f    // -1 confirmed on the robot (flip if it turns AWAY from the line)
-#define KP_STEER            12.0f    // turn per sensor-spacing of line offset (outside the deadband)
+#define KP_STEER            18.0f    // turn per sensor-spacing of line offset (outside the deadband)
 #define KD_STEER            5.0f     // DAMPING: opposes the line moving across the bar (stops oversteer)
                                      //   still overshoots -> raise (8..12); twitchy/jittery -> lower
 #define STEER_DEADBAND      0.6f     // |POS| below this = "centred", no steering (stops left-right hunting)
@@ -133,22 +152,27 @@ typedef struct {
 #define DRIVE_ENABLE        1        // 0 = no forward drive: robot behaves exactly like Stage 2
 #define DRIVE_SIGN          -1.0f     // +1: roll in the motors' FORWARD direction. Flip to -1.0f if
                                      //     the robot rolls AWAY from the side the sensor bar is on
-#define DRIVE_SPEED         200.0f   // cruise speed in averaged-PWM units (was 100: too little to get moving)
+#define DRIVE_LEAN_DEG      5.775f     // *** MAIN KNOB *** fixed forward lean while following.
+                                     //   doesn't move -> raise (2.0, 2.5); too fast -> lower (1.0)
+#define DRIVE_SPEED_LIMIT   9999.0f   // above this speed estimate the lean is reduced...
+#define KV_LIMIT            0.02f    //   ...by this many deg per unit above the limit (can go negative = slow down)
 #define SPEED_TAU_S         0.5f     // speed estimate smoothing time
-#define KV_LEAN             0.01f    // deg of lean per unit of speed error
-#define KI_LEAN             0.01f    // lean keeps growing (deg/s per unit) while it is too slow,
-                                     //   so friction can't stall it; 0 = off
-#define FF_LEAN_DEG         0.8f     // steady forward lean while following (overcomes rolling friction);
-                                     //   the speed loop adds to / takes away from this
-#define KICK_LEAN_DEG       2.0f     // START KICK: fixed lean when it starts from (nearly) standing still
-#define KICK_TIME_S         0.8f     //   ...for this long, then the speed loop takes over smoothly
+#define KV_BRAKE            0.02f    // braking: deg of lean back per unit of speed (stronger = stops sooner)
+#define KICK_LEAN_DEG       3.5f     // START KICK: extra lean when it starts from (nearly) standing still
+#define KICK_TIME_S         1.0f     //   ...for this long, then it eases down to DRIVE_LEAN_DEG
 #define KICK_BELOW_SPEED    60.0f    //   kick only if the speed estimate is below this when following starts
-#define MAX_LEAN_DEG        2.5f     // never lean more than this to drive
-#define LEAN_RATE_DPS       3.0f     // lean changes at most this fast (deg/s) -> no jolts
+#define MAX_LEAN_DEG        7.5f     // never lean more than this to drive
+#define LEAN_RATE_DPS       6.0f     // lean changes at most this fast (deg/s) -> no jolts
+#define DRIVE_LED_PIN       LD6_Pin  // green LED: ON while it is trying to drive (kick or follow)
 #define DRIVE_LOST_TIME_S   0.3f     // keep driving over gaps shorter than this
-#define DRIVE_BRAKE_TIME_S  2.0f     // line lost: brake to a stop for this long, then plain balancing
+#define BRAKE_MIN_TIME_S    1.0f     // line lost: always brake at least this long
+#define BRAKE_MAX_TIME_S    5.0f     //   ...and at most this long
+#define STOP_SPEED          30.0f    //   braking ends once the speed estimate stays below this...
+#define STOP_HOLD_TIME_S    0.5f     //   ...for this long -> then plain balancing
 #define DRIVE_LOST_TICKS    ((uint16_t)(DRIVE_LOST_TIME_S  / DT))
-#define DRIVE_BRAKE_TICKS   ((uint16_t)(DRIVE_BRAKE_TIME_S / DT))
+#define BRAKE_MIN_TICKS     ((uint16_t)(BRAKE_MIN_TIME_S / DT))
+#define BRAKE_MAX_TICKS     ((uint16_t)(BRAKE_MAX_TIME_S / DT))
+#define STOP_HOLD_TICKS     ((uint16_t)(STOP_HOLD_TIME_S / DT))
 #define KICK_TICKS          ((uint16_t)(KICK_TIME_S / DT))
 /* USER CODE END PD */
 
@@ -179,6 +203,7 @@ static float gyro_offset = 0.0f;
 static float acc_offset  = 0.0f;
 static float last_gyro   = 0.0f;     // last good readings (used if a bus read fails)
 static float last_acc    = 0.0f;
+static volatile int16_t last_ax = 0, last_az = 0;   // raw accel, for plotting only
 
 volatile float    shared_angle  = 0;
 volatile float    shared_acc    = 0;
@@ -198,15 +223,18 @@ static float    steer_d_f        = 0.0f;   // smoothed rate of change of the lin
 /* ---- Drive state (used only inside the TIM6 balance loop) ---- */
 static float    drive_v_est       = 0.0f;   // speed estimate (averaged motor command)
 static float    drive_lean        = 0.0f;   // setpoint offset given to the PID (deg)
-static float    drive_i           = 0.0f;   // integral part of the lean (deg)
 static uint16_t drive_brake_ticks = 0xFFFFU;
 static uint8_t  drive_mode        = 0;      // 0 = idle, 1 = following, 2 = braking, 3 = start kick
 static uint16_t drive_kick_ticks  = 0;      // start kick time left
+static uint16_t drive_still_ticks = 0;      // braking: how long the speed estimate has been small
 volatile float    shared_lean   = 0;
 volatile float    shared_speed  = 0;
 volatile uint8_t  shared_mode   = 0;
+static volatile plot_extra_t shared_extra;   // PID terms, wheel PWM, raw accel (plotting only)
 volatile uint32_t bus_errors    = 0;
 volatile uint8_t  display_flag  = 0;
+volatile uint8_t  log_mode      = LOG_START_MODE;
+volatile uint8_t  log_divider   = UART_DIVIDER;
 
 /* ---- Line sensors ---- */
 /* Scan order = rank order. Physical position on the bar: D1 = 1 ... D8 = 8.
@@ -240,6 +268,8 @@ static volatile uint32_t line_scan_err  = 0;     // scans dropped (missed conver
 static volatile uint8_t  line_black     = 0;     // bit i = sensor line_dnum[i] sees black
 static volatile uint8_t  line_found     = 0;     // 1 = a line is under the bar
 static volatile float    line_pos       = 0.0f;  // + = toward D1 (right motor), - = toward D8 (left motor)
+static uint8_t           line_last_black = 0;    // sensors that saw the line last time it was seen
+static uint16_t          line_gap_scans  = 0;    // scans spent in a filled-in gap
 
 #if ENABLE_LOGGING
 char msg[200];
@@ -357,6 +387,7 @@ static float Acc_GetAngle(void)
   }
   int16_t x = (int16_t)((b[1] << 8) | b[0]);
   int16_t z = (int16_t)((b[5] << 8) | b[4]);
+  last_ax = x;  last_az = z;                         // plotting only
 
   last_acc = ACC_SIGN * atan2f((float)x, (float)z) * RAD_TO_DEG - acc_offset;
   return last_acc;
@@ -460,6 +491,8 @@ static void Motors_Drive(float u, float turn)
   Wheel_Command(u - turn, &dir_r, &duty_r);    // right wheel slower -> turn right
   Wheel_Command(u + turn, &dir_l, &duty_l);    // left wheel faster
 
+  shared_extra.pwm_r = (dir_r == FORWARD) ? (int16_t)duty_r : (dir_r == BACKWARD) ? -(int16_t)duty_r : 0;  // plotting only
+  shared_extra.pwm_l = (dir_l == FORWARD) ? (int16_t)duty_l : (dir_l == BACKWARD) ? -(int16_t)duty_l : 0;
   setRightMotor(RIGHT_INVERT ? flip_dir(dir_r) : dir_r, duty_r);
   setLeftMotor (LEFT_INVERT  ? flip_dir(dir_l) : dir_l, duty_l);
 }
@@ -560,13 +593,40 @@ static void Line_Process(void)
 
   line_black = black;
   if (count >= 1U && count <= LINE_MAX_BLACK) {
-    line_pos   = 4.5f - sum / (float)count;      // 0 = centre of the bar (between D4 and D5)
-    line_found = 1;
+    line_pos        = LINE_CENTRE - sum / (float)count;   // D3 = +1, D5 = -1, D1 = +3, D8 = -4
+    line_found      = 1;
+    line_last_black = black;
+    line_gap_scans  = 0;
     HAL_GPIO_WritePin(GPIOE, LINE_LED_PINS, GPIO_PIN_SET);
-  } else {
-    line_found = 0;
-    HAL_GPIO_WritePin(GPIOE, LINE_LED_PINS, GPIO_PIN_RESET);
+    return;
   }
+
+#if LINE_GAP_FILL
+  /* No sensor sees the line, but the dead sensors D4 and D7 leave holes in the bar.
+     If the line was last seen ONLY next to a hole, it has moved into that hole:
+       last seen at D3 and/or D5 -> it is under D4
+       last seen at D6 and/or D8 -> it is under D7 (or just past D8: same steering direction)
+     Bit i follows line_dnum[]: D1=bit0 D2=bit1 D3=bit2 D5=bit3 D6=bit4 D8=bit5. */
+  if (count == 0U && line_last_black != 0U && line_gap_scans < LINE_GAP_SCANS) {
+    const uint8_t next_to_d4 = (1U << 2) | (1U << 3);   // D3, D5
+    const uint8_t next_to_d7 = (1U << 4) | (1U << 5);   // D6, D8
+    float gap_pos = 0.0f;
+    uint8_t in_gap = 0;
+    if ((line_last_black & (uint8_t)~next_to_d4) == 0U) { gap_pos = LINE_CENTRE - 4.0f; in_gap = 1; }
+    else if ((line_last_black & (uint8_t)~next_to_d7) == 0U) { gap_pos = LINE_CENTRE - 7.0f; in_gap = 1; }
+    if (in_gap) {
+      line_gap_scans++;
+      line_pos   = gap_pos;
+      line_found = 1;
+      HAL_GPIO_WritePin(GPIOE, LINE_LED_PINS, GPIO_PIN_SET);
+      return;
+    }
+  }
+#endif
+
+  line_found      = 0;
+  line_last_black = 0;
+  HAL_GPIO_WritePin(GPIOE, LINE_LED_PINS, GPIO_PIN_RESET);
 }
 
 // ADC interrupt: called once per conversion. The last one of the scan also has EOS set.
@@ -675,6 +735,49 @@ static void Print_Data(float acc_a, float gyro_r, float angle, float out,
 #endif
 }
 
+/* ---- CSV for the live plotter (plot_serial.py). Column order must match the plotter. ---- */
+#define CSV_HEADER "#,t_ms,angle,gyro,acc,out,turn,lean,spd,pos,found,mode,D1,D2,D3,D5,D6,D8,bus_err,scan_drop,p,i,d,pwm_r,pwm_l,ax,az\r\n"
+
+static void Print_CSV(float angle, float gyro_r, float acc_a, float out, float turn,
+                      float lean, float speed, float pos, uint8_t found, uint8_t mode,
+                      const int16_t *rel, const plot_extra_t *x)
+{
+  char an[16], gg[16], aa[16], ln[16], ps[16], pp[16], ii[16], dd[16];
+  fmt2(an, sizeof(an), angle);
+  fmt2(gg, sizeof(gg), gyro_r);
+  fmt2(aa, sizeof(aa), acc_a);
+  fmt2(ln, sizeof(ln), lean);
+  fmt2(ps, sizeof(ps), found ? pos : 0.0f);
+  fmt2(pp, sizeof(pp), x->p);
+  fmt2(ii, sizeof(ii), x->i);
+  fmt2(dd, sizeof(dd), x->d);
+  int len = snprintf(msg, sizeof(msg),
+                     "$,%lu,%s,%s,%s,%d,%d,%s,%d,%s,%u,%u,%d,%d,%d,%d,%d,%d,%lu,%lu,%s,%s,%s,%d,%d,%d,%d\r\n",
+                     (unsigned long)HAL_GetTick(), an, gg, aa, (int)out, (int)turn, ln, (int)speed,
+                     ps, (unsigned)found, (unsigned)mode,
+                     rel[0], rel[1], rel[2], rel[3], rel[4], rel[5],
+                     (unsigned long)bus_errors, (unsigned long)line_scan_err,
+                     pp, ii, dd, x->pwm_r, x->pwm_l, x->ax, x->az);
+  UART_Send(len);
+}
+
+static void Print_Str(const char *s)
+{
+  int len = snprintf(msg, sizeof(msg), "%s", s);
+  UART_Send(len);
+}
+
+static void Print_Help(void)
+{
+  Print_Str("\r\n=== Commands (type one key in the serial terminal) ===\r\n");
+  Print_Str("  t = TEXT mode, 20 Hz readable lines (default)\r\n");
+  Print_Str("  c = CSV mode, 50 Hz, for plot_serial.py / logging\r\n");
+  Print_Str("  q = quiet (no output)\r\n");
+  Print_Str("  w = show white calibration again\r\n");
+  Print_Str("  h = this help\r\n");
+  Print_Str("\r\n");
+}
+
 static void Print_LineCal(uint8_t ok)
 {
   int len = snprintf(msg, sizeof(msg),
@@ -750,28 +853,31 @@ static void Drive_Reset(void)
 {
   drive_v_est       = 0.0f;
   drive_lean        = 0.0f;
-  drive_i           = 0.0f;
   drive_brake_ticks = 0xFFFFU;
   drive_mode        = 0;
   drive_kick_ticks  = 0;
+  drive_still_ticks = 0;
+  HAL_GPIO_WritePin(GPIOE, DRIVE_LED_PIN, GPIO_PIN_RESET);
 }
 
 // Lean that pushes the speed estimate toward v_target.
 // With error = setpoint - angle, a NEGATIVE angle makes the PID drive FORWARD,
 // so leaning toward the FORWARD side = negative setpoint offset.
-// following = 1: feed-forward lean + P + I (driving). following = 0: P only (braking).
-static float Drive_SpeedLean(float v_target, uint8_t following)
+// Braking: lean back in proportion to the speed estimate (P only).
+static float Drive_BrakeLean(void)
 {
-  float err = v_target - drive_v_est;
-  float ff  = 0.0f;
-  if (following) {
-    ff = DRIVE_SIGN * FF_LEAN_DEG;
-    drive_i = clampf(drive_i + KI_LEAN * err * DT, -MAX_LEAN_DEG, MAX_LEAN_DEG);
-  } else {
-    drive_i = 0.0f;
-  }
-  float lean = clampf(ff + KV_LEAN * err + drive_i, -MAX_LEAN_DEG, MAX_LEAN_DEG);
+  float lean = clampf(KV_BRAKE * (0.0f - drive_v_est), -MAX_LEAN_DEG, MAX_LEAN_DEG);
   return -lean;
+}
+
+// Following: a FIXED forward lean, reduced only if the speed estimate gets too high.
+static float Drive_FollowLean(void)
+{
+  float speed = DRIVE_SIGN * drive_v_est;            // speed in the driving direction
+  float lean  = DRIVE_LEAN_DEG;
+  if (speed > DRIVE_SPEED_LIMIT) lean -= KV_LIMIT * (speed - DRIVE_SPEED_LIMIT);
+  lean = clampf(lean, -MAX_LEAN_DEG, MAX_LEAN_DEG);
+  return -DRIVE_SIGN * lean;                         // same sign convention as the kick
 }
 
 // Returns the setpoint offset (deg) to add to SETPOINT_DEG. Exactly 0 when idle.
@@ -790,29 +896,31 @@ static float Drive_Update(void)
       drive_kick_ticks = KICK_TICKS;
     }
     drive_brake_ticks = 0;
+    drive_still_ticks = 0;
 
     if (drive_mode == 3 && drive_kick_ticks > 0U) {       // START KICK: fixed lean, ignore speed estimate
       drive_kick_ticks--;
       lean_target = -DRIVE_SIGN * KICK_LEAN_DEG;
-      if (drive_kick_ticks == 0U) {
-        // hand over smoothly: preload the integral so the speed loop starts at the current lean
-        float err = DRIVE_SIGN * DRIVE_SPEED - drive_v_est;
-        drive_i = clampf(-drive_lean - DRIVE_SIGN * FF_LEAN_DEG - KV_LEAN * err,
-                         -MAX_LEAN_DEG, MAX_LEAN_DEG);
-        drive_mode = 1;
-      }
+      if (drive_kick_ticks == 0U) drive_mode = 1;         // then ease down to the follow lean
     } else {
-      drive_mode = 1;                                     // following
-      lean_target = Drive_SpeedLean(DRIVE_SIGN * DRIVE_SPEED, 1U);
+      drive_mode = 1;                                     // following: fixed lean
+      lean_target = Drive_FollowLean();
     }
-  } else if (armed && drive_brake_ticks < DRIVE_BRAKE_TICKS) {
-    drive_mode = 2;                                       // line lost: brake to a stop
+  } else if (armed && drive_brake_ticks < BRAKE_MAX_TICKS) {
+    drive_mode = 2;                                       // line lost: brake until it has stopped
     drive_brake_ticks++;
-    lean_target = Drive_SpeedLean(0.0f, 0U);
+    if (fabsf(drive_v_est) < STOP_SPEED) { if (drive_still_ticks < 0xFFFFU) drive_still_ticks++; }
+    else drive_still_ticks = 0;
+    if (drive_brake_ticks >= BRAKE_MIN_TICKS && drive_still_ticks >= STOP_HOLD_TICKS) {
+      drive_brake_ticks = BRAKE_MAX_TICKS;                // stopped: hand back to plain balancing
+    }
+    lean_target = Drive_BrakeLean();
   } else {
     drive_mode = 0;                                       // idle: plain balancing
-    drive_i    = 0.0f;
   }
+
+  HAL_GPIO_WritePin(GPIOE, DRIVE_LED_PIN,
+                    (drive_mode == 1 || drive_mode == 3) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
   float step = LEAN_RATE_DPS * DT;
   drive_lean += clampf(lean_target - drive_lean, -step, step);
@@ -853,6 +961,14 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     lean = Drive_Update();                                // NEW: 0 when idle
     control = PID_Update(&pid, SETPOINT_DEG + lean, imu.angle, imu.gyro, DT);
     Drive_FeedOutput(control);                            // NEW: speed estimate
+
+    // plotting only: the same three terms PID_Update just added up (before its clamp)
+    shared_extra.p = KP * ((SETPOINT_DEG + lean) - imu.angle);
+    shared_extra.i = KI * pid.integral;
+    shared_extra.d = -KD * imu.gyro;
+  }
+  if (fabsf(imu.angle) > FALL_ANGLE_DEG) {
+    shared_extra.p = shared_extra.i = shared_extra.d = 0.0f;
   }
   Motors_Drive(control, turn);                            // NEW: + turn (0 = exactly as before)
 
@@ -864,9 +980,11 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   shared_lean   = lean;
   shared_speed  = drive_v_est;
   shared_mode   = drive_mode;
+  shared_extra.ax = last_ax;
+  shared_extra.az = last_az;
 
 #if ENABLE_LOGGING
-  if (++counter >= UART_DIVIDER) {
+  if (++counter >= log_divider) {
     counter = 0;
     display_flag = 1;
   }
@@ -897,7 +1015,7 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+    HAL_Init();
 
   /* USER CODE BEGIN Init */
 
@@ -937,6 +1055,7 @@ int main(void)
   IMU_OffsetCalibrate();                 // hold the robot upright and still (~3 s)
 #if ENABLE_LOGGING
   Print_LineCal(line_ok);
+  Print_Help();
 #else
   (void)line_ok;
 #endif
@@ -957,12 +1076,31 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 #if ENABLE_LOGGING
+    /* ---- one-key commands from the serial terminal (polled, no interrupt needed) ---- */
+    if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_ORE)) __HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
+    if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_RXNE)) {
+      char c = (char)(huart1.Instance->RDR & 0xFFU);
+      if (c == 'c' || c == 'C') {
+        log_divider = PLOT_DIVIDER; log_mode = LOG_CSV;
+        Print_Str(CSV_HEADER);
+      } else if (c == 't' || c == 'T') {
+        log_divider = UART_DIVIDER; log_mode = LOG_TEXT;
+      } else if (c == 'q' || c == 'Q') {
+        log_mode = LOG_QUIET;
+      } else if (c == 'w' || c == 'W') {
+        Print_LineCal(1U);
+      } else if (c == 'h' || c == 'H' || c == '?') {
+        Print_Help();
+      }
+    }
+
     if (display_flag) {
       display_flag = 0;
 
       float s_acc, s_gyro, s_angle, s_out, s_pos, s_turn, s_lean, s_speed;
       uint8_t s_found, s_black, s_mode;
       int16_t s_rel[LINE_NUM];
+      plot_extra_t s_x;
       __disable_irq();
       s_acc   = shared_acc;
       s_gyro  = shared_gyro;
@@ -976,10 +1114,18 @@ int main(void)
       s_speed = shared_speed;
       s_mode  = shared_mode;
       for (uint8_t i = 0; i < LINE_NUM; i++) s_rel[i] = line_rel[i];
+      s_x.p = shared_extra.p;  s_x.i = shared_extra.i;  s_x.d = shared_extra.d;
+      s_x.pwm_r = shared_extra.pwm_r;  s_x.pwm_l = shared_extra.pwm_l;
+      s_x.ax = shared_extra.ax;  s_x.az = shared_extra.az;
       __enable_irq();
 
-      Print_Data(s_acc, s_gyro, s_angle, s_out, s_found, s_black, s_pos, s_rel, s_turn,
-                 s_lean, s_speed, s_mode);
+      if (log_mode == LOG_TEXT) {
+        Print_Data(s_acc, s_gyro, s_angle, s_out, s_found, s_black, s_pos, s_rel, s_turn,
+                   s_lean, s_speed, s_mode);
+      } else if (log_mode == LOG_CSV) {
+        Print_CSV(s_angle, s_gyro, s_acc, s_out, s_turn, s_lean, s_speed, s_pos,
+                  s_found, s_mode, s_rel, &s_x);
+      }
     }
 #endif
   }
